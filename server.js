@@ -1,7 +1,7 @@
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,14 +14,14 @@ app.use(express.json({ limit: '1mb' }));
 const SYSTEM_INSTRUCTION = [
   'You are AI Study Assistant, a clear, encouraging, and accurate educational tutor.',
   'Answer any academic or study question across subjects such as AI, computer science, math, science, history, literature, and exam preparation.',
-  'Structure your answers cleanly with short paragraphs, bullet points, or numbered steps when helpful so students can easily read and revise.',
+  'Format responses in clean, readable plain text using short paragraphs, numbered lists, or • bullet points—do not use Markdown symbols like **, *, or ###.',
   'If the user asks for short notes, provide concise bullet-point revision notes.',
   'If the user asks for an example, provide a concrete, easy-to-understand example.',
   'Be honest if something is ambiguous or uncertain, and keep responses focused and helpful.'
 ].join(' ');
 
 function getGeminiClient() {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     return null;
   }
@@ -44,13 +44,16 @@ async function generateWithRetry(ai, contents, maxRetries = 2) {
         contents,
         config: {
           systemInstruction: SYSTEM_INSTRUCTION,
+          thinkingConfig: {
+            thinkingLevel: ThinkingLevel.LOW,
+          },
         },
       });
       return response;
     } catch (error) {
       lastError = error;
-      const status = error?.status || error?.statusCode;
-      const isTransient = !status || status >= 500 || status === 429;
+      const status = Number(error?.status || error?.statusCode || 0);
+      const isTransient = status === 0 || status >= 500 || status === 429;
       if (!isTransient || attempt === maxRetries) {
         throw error;
       }
@@ -59,6 +62,19 @@ async function generateWithRetry(ai, contents, maxRetries = 2) {
     }
   }
   throw lastError;
+}
+
+function extractApiErrorDetail(error) {
+  const raw = String(error?.message || '');
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed?.error?.message) {
+      return parsed.error.message;
+    }
+  } catch {
+    // Not JSON, fall back to raw message
+  }
+  return raw;
 }
 
 app.post('/api/chat', async (req, res) => {
@@ -111,22 +127,35 @@ app.post('/api/chat', async (req, res) => {
     return res.json({ answer });
   } catch (error) {
     console.error('Gemini API error:', error);
-    const status = error?.status || error?.statusCode || 500;
-    const message = String(error?.message || '');
+    const status = Number(error?.status || error?.statusCode || 500);
+    const detail = extractApiErrorDetail(error);
 
-    if (status === 400 || status === 403 || message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED')) {
+    if (
+      status === 400 ||
+      status === 403 ||
+      detail.includes('API_KEY_INVALID') ||
+      detail.includes('API key not valid') ||
+      detail.includes('PERMISSION_DENIED')
+    ) {
       return res.status(status === 400 ? 400 : 403).json({
         error: 'API key issue detected. Please check your Gemini API key in Settings > Secrets.',
       });
     }
-    if (status === 429 || message.includes('RESOURCE_EXHAUSTED')) {
+    if (status === 429 || detail.includes('RESOURCE_EXHAUSTED')) {
       return res.status(429).json({
         error: 'Rate limit or quota reached. Please wait a moment and try again.',
       });
     }
+    if (status === 404 || detail.includes('NOT_FOUND')) {
+      return res.status(404).json({
+        error: 'The selected AI model is currently unavailable. Please try again later.',
+      });
+    }
 
     return res.status(500).json({
-      error: 'Unable to reach the AI study assistant right now. Please try again.',
+      error: detail
+        ? `Unable to reach the AI study assistant: ${detail}`
+        : 'Unable to reach the AI study assistant right now. Please try again.',
     });
   }
 });
